@@ -220,10 +220,19 @@ and sat at the covariate floor.
   code. Why T2D: it is the only configuration the authors published, and the replication reached the paper's DeepGP
   level with it on our data (0.648-0.652 against 0.64). One setting for all diseases is the little-selection figure
   of CLAUDE.md section 6.
-  - **Sensitivity check (27 November 2026).** We tested the sensitivity of the T2D replication to hyperparameters by
-    rerunning it with the published settings of five other diseases (MI, heart failure, CVD, stroke and CAD; Supp.
-    Table 7), excluding atrial fibrillation and atherosclerosis, whose settings would not fit in our GPUs. Results
-    pending (`runs/deepgp_hparam_check` in the master repo).
+  - **Replication and sensitivity to the settings (Robert, 28 November 2026).** We ran a replication of the classic
+    DeepGP paper on type 2 diabetes. Our replication deviated from the original methods in the following ways due to
+    data availability constraints: we drew cases and controls from the White British participants rather than the
+    broader White European participants (235,872 vs 364,541 people), and we defined diabetes through hospital
+    records only rather than including self-reported diabetes and HbA1c, which reduced the case count by 2,384
+    (11.1% reduction). We found DeepGP performed the same or better on T2D than was reported in the original paper,
+    with replication AUROC of 0.648 (95% CI 0.629 to 0.666) against original reported AUROC of 0.64.
+
+    It was computationally infeasible to retune DeepGP's hyperparameters for all 150 trials on UKB data, so we used
+    the published type 2 diabetes hyperparameters in our trials. To test for possible loss of AUROC due to mistuned
+    hyperparameters, we repeated the DeepGP type 2 diabetes replication with the published hyperparameters of five
+    other diseases. We found a maximum loss of AUROC of 0.002, with no set of hyperparameters resulting in
+    inferiority at P < 0.05 confidence.
 - **Code.** DeepWideGP `main_genome.py`, the published training script, lightly edited (commit 50f0ae6, frozen in
   `runs/classic_deepgp_ladder/code_50f0ae6`):
   - the published test scoring is commented out; the best model scores the tuning set instead;
