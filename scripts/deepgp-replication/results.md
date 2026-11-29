@@ -49,7 +49,12 @@ dosages, GWAS of 215,872 people: DeepGP 0.493 matched and 0.692 random, against 
    atrial fibrillation. The same PRS joined outside the GWAS adds +0.013 to +0.032, every interval above zero.
 6. **Validation inside the GWAS cannot see the overfitting** (Fig. 2a, Fig. 3). The paper's GWAS included its
    validation people (stated in its limitations), as ours did. Both the recipe and DeepGP score 0.93-0.99 there and
-   about 0.65 on new people, from the first check onwards. Validation is so flat that two identical runs kept
+   about 0.65 on new people, from the first check onwards. The gap comes from the shared GWAS, not from a leak. With
+   the GWAS refitted without the validation people (leakage check):
+   - DeepGP's kept model scored 0.647 (0.632 to 0.661) on validation and 0.648 (0.630 to 0.667) on test;
+   - validation and test differed by at most 0.003 at every check;
+   - the PRS's and the recipe's gaps closed the same way, from +0.405 to +0.015 and from +0.335 to +0.004;
+   - test AUROC did not change. Validation is so flat that two identical runs kept
    different passes (6 and 12; test 0.652 and 0.643).
 7. **Other methods on the cohort's own GWAS overfit the same way.** LDpred2-auto scores 0.95 on its GWAS people and
    0.62 on new people; with covariates (recipe) 0.686, the only genetic model above covariates alone (0.678).
