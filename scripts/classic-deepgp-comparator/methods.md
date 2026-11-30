@@ -336,8 +336,10 @@ number of SNPs it is offered? The study's design is shared by every model (plan 
   fixed numbers fitted outside training, three per SNP used (the risk-allele sign from the GWAS, and the training mean
   and standard deviation of the dosage). Tuning loss and AUROC are kept at every check, with the step, people seen and
   time.
-- **Checks.** Every run's saved tuning predictions must give its recorded AUROC, and re-scoring its best checkpoint must
-  give the AUROC logged at that check within 10⁻⁶. The first run, the cheapest cell (13,199 people, 79,027 SNPs) for
+- **Checks.** Before any cell, one ladder run (13,199 people, I10, all SNPs, seed 1) is trained again with the same code
+  and settings; its tuning AUROC must equal the ladder's recorded value within 10⁻⁶, or no cell runs. Every run's saved
+  tuning predictions must give its recorded AUROC, and re-scoring its best checkpoint must give the AUROC logged at that
+  check within 10⁻⁶. The first run, the cheapest cell (13,199 people, 79,027 SNPs) for
   I10, is a smoke run: before the others start, its SNPs must all lie in the subset, its counts and weights must be
   recorded, and a fresh process re-scoring its best checkpoint must give back its tuning AUROC within 10⁻⁶.
 - **Order.** Cells run cheapest first, by people × SNPs offered, through the study's priority lane of the shared GPU

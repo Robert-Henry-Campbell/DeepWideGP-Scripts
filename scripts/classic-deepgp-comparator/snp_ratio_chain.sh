@@ -1,6 +1,8 @@
 #!/bin/bash
 # Classic DeepGP in the SNPs-per-person study (methods.md, "SNPs-per-person study"): 600 runs, cheapest cell first
-# (snp_ratio.py order). The SNP lists are built in the background (CPU, 8 threads), in that order. Each run waits for its
+# (snp_ratio.py order). The SNP lists are built in the background (CPU, 8 threads), in that order. First a gate
+# (CLAUDE.md section 8): one ladder run, retrained with this code, must reproduce its recorded tuning AUROC within 1e-6
+# (snp_ratio.py repro); if it does not, no cell starts and FAILED holds both values. Each run then waits for its
 # cell folder (<DS>/<cell>/build_log.json) and its list, and for /mnt/sdg to keep 200 GB free; it then takes a card in
 # the study's priority lane (sourced from QUEUE_READY) declaring its GPU memory and CORES, trains and is collected
 # (snp_ratio.py run), and frees the card. The first run is the smoke run (hm3plus_n13199_s79k, I10), checked on its card
@@ -40,6 +42,26 @@ wait_until() {   # wait_until <what> <test...>: true once the test passes; false
   done
 }
 disk_ok() { [ "$(free_gb)" -ge "$FREE_GB" ]; }
+
+gate() {   # the reproduction of a ladder run, once (repro.done); true when it has passed
+  local gib s
+  [ -f "$R/repro.done" ] && return 0
+  gib=$("$PY" "$HERE/snp_ratio.py" gib repro 2>> "$R/logs/repro.log")
+  [[ $gib =~ ^[0-9]+$ ]] || { fail "FAILED declaring the reproduction's memory; see logs/repro.log"; return 1; }
+  wait_until "the reproduction waits: $DISK would keep under $((FREE_GB - 1)) GB free" disk_ok || return 1
+  take_gpu snpratio_deepgp "$LOG" "$gib" "$CORES" || { note "no GPU taken for the reproduction (STOP in the queue)"; return 1; }
+  note "reproduction of the ladder's hm3plus_n13199/I10 (all SNPs) on GPU $GPU ($gib GiB declared)"
+  CUDA_VISIBLE_DEVICES=$GPU "$PY" "$HERE/snp_ratio.py" repro >> "$R/logs/repro.log" 2>&1
+  s=$?
+  release_gpu
+  if [ $s -eq 0 ]; then
+    touch "$R/repro.done"
+    note "reproduction passed: $(grep '^{"run"' "$R/logs/repro.log" | tail -n 1)"
+    return 0
+  fi
+  fail "FAILED the reproduction of the ladder's run, so no cell starts: $(grep '^{"run"' "$R/logs/repro.log" | tail -n 1)"
+  return 1
+}
 
 worker() {
   local k=$1 run cell d rl gib s
@@ -87,8 +109,7 @@ mkdir "$R/claims"
 note "chain start (pid $$): ${#RUNS[@]} runs, $WORKERS workers, code $CODE"
 rm -f "$D/lists.failed"
 { "$PY" "$HERE/snp_ratio.py" build >> "$R/logs/lists.log" 2>&1 && touch "$D/lists.done" || touch "$D/lists.failed"; } &
-if wait_until "waits for $QREADY" test -e "$QREADY"; then
-  . "$QREADY"
+if wait_until "waits for $QREADY" test -e "$QREADY" && { . "$QREADY"; gate; }; then
   worker 1 &
   first=$!
   until [ -f "$R/smoke.done" ] || [ -f "$R/FAILED" ] || ! kill -0 "$first" 2> /dev/null; do sleep "$WAIT"; done

@@ -1,5 +1,6 @@
 """Classic DeepGP in the SNPs-per-person study: the GWAS cut to a pruned set before the clumping, the run order, the
-collection of a finished run and its checks, and the chain (with stand-ins for the runs and the GPU queue). Two GPU
+collection of a finished run and its checks, the reproduction gate, and the chain (with stand-ins for the runs and the
+GPU queue). Two GPU
 tests (skipped without one): a re-score that gives back a ladder run's record, and a short smoke run end to end.
     DEEPGP_REPO=<DeepWideGP 50f0ae6> python -m pytest scripts/classic-deepgp-comparator/test_snp_ratio.py -q"""
 import ast
@@ -136,6 +137,7 @@ def study(tmp_path, monkeypatch, labels=("I10", "E78", "K57")):
     (ds / "hm3plus" / "store.json").write_text(json.dumps({"labels": list(labels)}))
     for name, path in (("SETS_DIR", sets), ("DS", ds), ("D", tmp_path / "d"), ("R", tmp_path / "r")):
         monkeypatch.setattr(sr, name, str(path))
+    monkeypatch.setattr(sr, "SMOKE_PEAK_GIB", 2.5)
     return ds
 
 
@@ -165,15 +167,21 @@ def test_the_settings_are_the_ladders():
     assert sr.ARGS == ladder
 
 
-def test_the_memory_declared_follows_the_list_with_a_floor(tmp_path, monkeypatch):
-    study(tmp_path, monkeypatch)
+def test_the_memory_declared_is_the_smoke_peak_plus_the_lists_snps(tmp_path, monkeypatch):
+    study(tmp_path, monkeypatch)                                       # a smoke peak of 2.5 GiB
     d = pathlib.Path(sr.lst("hm3plus_n13199_s79k", "I10"))
     d.mkdir(parents=True)
     (d / "build_log.json").write_text(json.dumps({"per_chrom": {"1": 300, "2": 200}}))
-    assert sr.gib("hm3plus_n13199_s79k", "I10") == sr.MIN_GIB == 3
+    assert sr.gib("hm3plus_n13199_s79k", "I10") == 3                   # 64 x (1.7 x 500 + 4.35 x 300) KiB = 0.13 GiB
     big = {str(c): 2500 for c in range(1, 23)}                         # a ladder-sized list, 55,000 SNPs
     (d / "build_log.json").write_text(json.dumps({"per_chrom": big}))
-    assert sr.gib("hm3plus_n13199_s79k", "I10") == sr.declared_gib(big) == 9         # 6.37 GiB x 1.2 + 1, rounded up
+    assert sr.gib("hm3plus_n13199_s79k", "I10") == 11                  # 64 x (1.7 x 55,000 + 4.35 x 2,500) KiB = 6.37 GiB
+    monkeypatch.setattr(sr, "SMOKE_PEAK_GIB", 2.6)
+    assert sr.gib("hm3plus_n13199_s79k", "I10") == 11                  # 2.6 + 7.645 rounds up to 11 as well
+
+
+def test_the_smoke_peak_was_measured():
+    assert isinstance(sr.SMOKE_PEAK_GIB, float) and 0.5 < sr.SMOKE_PEAK_GIB < 8
 
 
 # ---- collecting a finished run ----
@@ -243,6 +251,7 @@ def test_collect_checks_a_run_and_writes_its_record_checks_and_tuning_prediction
     ("snps", "the network read 121 SNPs"),
     ("other_set", "the network read 120 SNPs"),
     ("computed_stats", "the training statistics are not the ladder's"),
+    ("peak", "a peak of 3073 MiB, over the 3 GiB declared"),
 ])
 def test_collect_refuses_a_run_that_fails_a_check_and_records_nothing(tmp_path, monkeypatch, spoil, message):
     import torch
@@ -257,6 +266,8 @@ def test_collect_refuses_a_run_that_fails_a_check_and_records_nothing(tmp_path, 
         torch.save({"optimizer_states": [{"state": {0: {"exp_avg": torch.zeros(458210)}}}]}, logs / "checkpoints" / "epoch=1-step=600.ckpt")
     elif spoil == "snps":
         r["snps"] = 121
+    elif spoil == "peak":
+        pass
     elif spoil == "other_set":
         b = pathlib.Path(sr.lst("hm3plus_n13199_s79k", "I10")) / "build_log.json"
         b.write_text(json.dumps({**json.loads(b.read_text()), "snp_set": "s157k"}))
@@ -264,7 +275,7 @@ def test_collect_refuses_a_run_that_fails_a_check_and_records_nothing(tmp_path, 
         (stats / "snp_stats_train_fedcba9876543210.npz").write_bytes(b"recomputed")
     (res / "results.json").write_text(json.dumps(r))
     with pytest.raises(RuntimeError, match=message):
-        sr.collect("hm3plus_n13199_s79k", "I10", 2100, 10.0)
+        sr.collect("hm3plus_n13199_s79k", "I10", 3073 if spoil == "peak" else 2100, 10.0)
     assert not os.path.exists(sr.record("hm3plus_n13199_s79k", "I10"))
     assert not os.path.exists(sr.scores("hm3plus_n13199_s79k", "I10"))
 
@@ -290,6 +301,11 @@ def test_gpu_memory_is_read_for_the_process_only(monkeypatch):
     monkeypatch.setattr(sr.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, ""))
     assert (sr.gpu_mib(456), sr.gpu_mib(123), sr.gpu_mib(789)) == (2500, 4000, 0)
 
+    def hung(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k["timeout"])
+    monkeypatch.setattr(sr.subprocess, "run", hung)
+    assert sr.gpu_mib(456) == 0                                        # a reading lost, the run goes on
+
 
 # ---- inside the most pruned set, on the real GWAS and LD panel ----
 
@@ -310,6 +326,91 @@ def test_inside_the_most_pruned_set_the_rule_keeps_every_snp_at_p_005(tmp_path):
     assert got == want and log["lead_snps"] == len(want) == log["snps_p_at_most_threshold"]
     assert log["snps_tested"] == len(ids) == 79027 and got <= ids
     assert not list((tmp_path / "clump").iterdir())
+
+
+# ---- the reproduction gate (CLAUDE.md section 8), with a stand-in for the training ----
+
+def stand_in_ladder(tmp_path, monkeypatch, recorded):
+    """The ladder's list folder for hm3plus_n13199/I10, its tuning checks and its record, and its statistics cache."""
+    from torch.utils.tensorboard import SummaryWriter
+    study(tmp_path, monkeypatch)
+    lad, lad_r = tmp_path / "ladder", tmp_path / "ladder_runs"
+    src, people = lad / "datasets" / "I10" / "hm3plus_n13199", tmp_path / "people"
+    src.mkdir(parents=True)
+    people.mkdir()
+    (src / "store.json").write_text(json.dumps({"store": "/main", "pos_mode": "pos", "labels": ["I10"], "covariates": [],
+                                                "snps": "snps.npz", "stats_dir": str(lad / "elsewhere")}))
+    np.savez(src / "snps.npz", idx_1=np.arange(3))
+    per = {**{str(c): 2936 for c in range(1, 12)}, "12": 2683}            # 34,979 SNPs, the longest 2,936: 4.41 GiB
+    (src / "build_log.json").write_text(json.dumps({"per_chrom": per}))
+    for sp in ("train", "val", "test"):
+        (people / f"{sp}.tsv").write_text("IID\n")
+        (src / f"samples_{sp}.tsv").symlink_to(people / f"{sp}.tsv")
+    stats = tmp_path / "ladder_stats" / "hm3plus_n13199"
+    stats.mkdir(parents=True)
+    (stats / "snp_stats_train_0123456789abcdef.npz").write_bytes(b"x")
+    monkeypatch.setattr(bl, "LADDER_STATS", str(tmp_path / "ladder_stats"))
+    w = SummaryWriter(str(lad / "work" / "hm3plus_n13199" / "I10" / "DeepGP" / "logs" / "DeepGP_snps_covs" / "I10" / "final_model"))
+    for step, a in ((299, 0.648212), (599, 0.63559), (899, 0.65318)):
+        w.add_scalar("val_auroc", a, step)
+        w.add_scalar("val_loss", 1.1, step)
+    w.close()
+    (lad_r / "results").mkdir(parents=True)
+    (lad_r / "results" / "hm3plus_n13199__I10.json").write_text(json.dumps({"val_auroc": recorded, "steps": 900, "snps": 34979}))
+    monkeypatch.setattr(sr, "LADDER", str(lad))
+    monkeypatch.setattr(sr, "LADDER_R", str(lad_r))
+    return src
+
+
+def stand_in_training(retrained, aurocs, extra_stats=False, peak=4800):
+    from torch.utils.tensorboard import SummaryWriter
+
+    def train(cell, disease, patience=None, data_dir=None, w=None):
+        assert (cell, disease, patience) == ("hm3plus_n13199", "I10", None)
+        assert (data_dir, w) == (f"{sr.D}/repro_n13199/datasets", f"{sr.D}/repro_n13199/work")
+        d = pathlib.Path(data_dir) / "I10" / "hm3plus_n13199"
+        stats = pathlib.Path(data_dir) / "stats" / "hm3plus_n13199"
+        assert json.loads((d / "store.json").read_text())["stats_dir"] == str(stats)   # its own, linking the ladder's
+        assert (stats / "snp_stats_train_0123456789abcdef.npz").is_symlink() and (d / "snps.npz").exists()
+        if extra_stats:
+            (stats / "snp_stats_train_fedcba9876543210.npz").write_bytes(b"recomputed")
+        res = pathlib.Path(w) / "DeepGP/results/DeepGP_snps_covs/I10/final_model"
+        res.mkdir(parents=True)
+        (res / "results.json").write_text(json.dumps({"val_auroc": retrained, "steps": 900, "snps": 34979}))
+        wr = SummaryWriter(str(pathlib.Path(w) / "DeepGP/logs/DeepGP_snps_covs/I10/final_model"))
+        for step, a in zip((299, 599, 899), aurocs):
+            wr.add_scalar("val_auroc", a, step)
+            wr.add_scalar("val_loss", 1.1, step)
+        wr.close()
+        return peak, 2400.0
+    return train
+
+
+LADDER_CHECKS = (0.648212, 0.63559, 0.65318)
+
+
+@pytest.mark.parametrize("retrained, aurocs, extra_stats, peak, passed, differs", [
+    (0.6531796141842438, LADDER_CHECKS, False, 4800, True, None),           # bit for bit
+    (0.6531796141842438 + 5e-7, LADDER_CHECKS, False, 4800, True, None),    # within 1e-6
+    (0.6531796141842438 + 2e-6, (0.648212, 0.6356, 0.65318), False, 4800, False, 600),
+    (0.6531796141842438, LADDER_CHECKS, True, 4800, False, None),           # statistics recomputed: not the ladder's
+    (0.6531796141842438, LADDER_CHECKS, False, 8193, False, None),          # over the 8 GiB declared
+])
+def test_the_gate_compares_a_retrained_ladder_run_with_its_record(tmp_path, monkeypatch, capsys, retrained, aurocs,
+                                                                   extra_stats, peak, passed, differs):
+    src = stand_in_ladder(tmp_path, monkeypatch, 0.6531796141842438)
+    before = sorted(os.listdir(src))
+    monkeypatch.setattr(sr, "train", stand_in_training(retrained, aurocs, extra_stats, peak))
+    assert sr.repro() is passed
+    out = json.loads((pathlib.Path(sr.R) / "repro_n13199" / "results.json").read_text())
+    assert (out["recorded"], out["retrained"], out["tolerance"]) == (0.6531796141842438, retrained, 1e-6)
+    assert out["first_check_that_differs"] == differs and out["ladder_statistics"] is not extra_stats
+    assert (out["gpu_peak_mib"], out["declared_gib"], out["steps"], out["ladder_steps"]) == (peak, 8, 900, 900)  # 2.5 + 1.2 x 4.41
+    assert out["within_declared"] is (peak <= 8192)
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == out
+    rows = pd.read_csv(pathlib.Path(sr.R) / "repro_n13199" / "checks.csv")
+    assert list(rows["step"]) == [300, 600, 900] and np.allclose(rows["ladder_tuning_auroc"], LADDER_CHECKS)
+    assert sorted(os.listdir(src)) == before                            # the ladder's folder untouched
 
 
 # ---- the chain, with stand-ins for snp_ratio.py and the GPU queue ----
@@ -333,7 +434,11 @@ elif step == "build":
         os.makedirs(b, exist_ok=True)
         open(os.path.join(b, "build_log.json"), "w").write("{}")
 elif step == "gib":
-    print(5)
+    print(7 if sys.argv[2] == "repro" else 5)
+elif step == "repro":
+    log("repro")
+    print('{"run": "hm3plus_n13199/I10", "recorded": 0.65, "retrained": 0.66}')
+    sys.exit(int(os.environ.get("REPRO_EXIT", "0")))
 elif step == "run":
     c, d = sys.argv[2:4]
     log(f"run {c}:{d} gpu={os.environ['CUDA_VISIBLE_DEVICES']}")
@@ -391,15 +496,18 @@ def test_one_worker_runs_the_smoke_run_and_its_checks_first_then_every_run_in_or
     go, R, D, _, _ = chain
     code, order, log = go(1)
     assert code == 0 and log[-1].startswith("exit 0 at ") and "chain done: all 5 runs collected" in log[-2]
-    assert order[0].startswith("run hm3plus_n13199_s79k:I10 gpu=") and order[1] == "check hm3plus_n13199_s79k:I10"
+    assert order[0] == "repro" and order[1].startswith("run hm3plus_n13199_s79k:I10 gpu=")       # the gate, then the smoke run
+    assert order[2] == "check hm3plus_n13199_s79k:I10" and (R / "repro.done").exists()
     assert [o.split()[1] for o in order if o.startswith("run ")] == [f"{c}:{d}" for c, d in RUNS]
     assert sum(o.startswith("check") for o in order) == 1 and (R / "smoke.done").exists()
+    assert any(l.endswith('reproduction passed: {"run": "hm3plus_n13199/I10", "recorded": 0.65, "retrained": 0.66}') for l in log)
     assert any(l.endswith('smoke run passed: {"run": "x", "problems": []}') for l in log)
     assert any("worker 1 hm3plus_n26287_s79k/E78 done: tuning AUROC 0.6000" in l for l in log)
     q = (R / "queue.log").read_text().splitlines()
     takes = [l.split() for l in q if l.startswith("take ")]
-    assert len(takes) == 5 and all(t[1] == "snpratio_deepgp" and t[3:] == ["5", "3"] for t in takes)
-    assert sum(l.startswith("release") for l in q) == 5 and (D / "lists.done").exists()
+    assert len(takes) == 6 and all(t[1] == "snpratio_deepgp" and t[4] == "3" for t in takes)
+    assert [t[3] for t in takes] == ["7"] + ["5"] * 5                   # each declares its own memory
+    assert sum(l.startswith("release") for l in q) == 6 and (D / "lists.done").exists()
 
 
 def test_several_workers_run_each_once_and_a_relaunch_runs_nothing_more(chain):
@@ -428,12 +536,26 @@ def test_a_smoke_run_that_fails_its_checks_stops_everything_and_runs_again_on_re
     go, R, _, _, _ = chain
     code, order, log = go(3, CHECK_EXIT="1")
     assert code == 1 and "FAILED the smoke checks of hm3plus_n13199_s79k/I10" in (R / "FAILED").read_text()
-    assert [o.split()[0] + " " + o.split()[1] for o in order] == ["run hm3plus_n13199_s79k:I10", "check hm3plus_n13199_s79k:I10"]
-    assert not (R / "smoke.done").exists() and (R / "queue.log").read_text().count("release") == 1
+    assert [" ".join(o.split()[:2]) for o in order] == ["repro", "run hm3plus_n13199_s79k:I10", "check hm3plus_n13199_s79k:I10"]
+    assert not (R / "smoke.done").exists() and (R / "queue.log").read_text().count("release") == 2
     (R / "FAILED").unlink()
     code, order, _ = go(3)                                               # its record exists, but not its checks
     runs = [o.split()[1] for o in order if o.startswith("run ")]
     assert code == 0 and runs[:2] == ["hm3plus_n13199_s79k:I10"] * 2 and len(runs) == 6
+
+
+def test_a_failed_reproduction_starts_no_cell_and_runs_again_on_relaunch(chain):
+    go, R, _, _, _ = chain
+    code, order, log = go(3, REPRO_EXIT="1")
+    failed = (R / "FAILED").read_text()
+    assert code == 1 and order == ["repro"] and not (R / "repro.done").exists()
+    assert "FAILED the reproduction of the ladder's run, so no cell starts" in failed and '"recorded": 0.65' in failed
+    assert "chain ended: 0 of 5 runs collected" in log[-2] and (R / "queue.log").read_text().count("release") == 1
+    (R / "FAILED").unlink()
+    code, order, _ = go(3)
+    assert code == 0 and order[:2] == ["repro", "repro"] and (R / "repro.done").exists()
+    code, order2, _ = go(3)
+    assert code == 0 and order2 == order                                 # passed once: not run again
 
 
 def test_runs_wait_for_their_cell_folder(chain):
@@ -441,7 +563,7 @@ def test_runs_wait_for_their_cell_folder(chain):
     (DS / "hm3plus_n13199_s79k" / "build_log.json").unlink()
     p = go(2, background=True)
     assert wait_for_line(R / "chain.log", "worker 1: hm3plus_n13199_s79k waits for its cell folder")
-    assert not (R / "order.log").exists()
+    assert (R / "order.log").read_text().splitlines() == ["repro"]     # the gate does not wait for the cells
     (DS / "hm3plus_n13199_s79k" / "build_log.json").write_text("{}")
     assert p.wait(timeout=60) == 0
     assert (R / "chain.log").read_text().count("waits for its cell folder") == 1
@@ -467,7 +589,7 @@ def test_a_stop_in_the_queue_ends_the_chain_cleanly(chain):
     go, R, _, _, tmp_path = chain
     (tmp_path / "STOP").write_text("")
     code, order, log = go(2)
-    assert code == 1 and not order and any("no GPU taken (STOP in the queue)" in l for l in log)
+    assert code == 1 and not order and any("no GPU taken for the reproduction (STOP in the queue)" in l for l in log)
     assert "chain ended: 0 of 5 runs collected" in log[-2] and not (R / "FAILED").exists()
 
 

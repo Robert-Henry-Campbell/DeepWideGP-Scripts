@@ -6,7 +6,8 @@ the ladder's: its code (DeepWideGP 50f0ae6, named by DEEPGP_REPO) and settings (
 the HapMap3+ store with base-pair positions, the rung's training statistics, the stopping rule and the 30-pass cap.
     python snp_ratio.py order                    the runs, cheapest cell first (people x SNPs): "<cell> <disease>"
     python snp_ratio.py build                    every run's SNP list, in that order (CPU)
-    python snp_ratio.py gib <cell> <disease>     the GPU memory the run declares to the queue
+    python snp_ratio.py gib <cell> <disease>     the GPU memory the run declares to the queue ("gib repro": the gate's)
+    python snp_ratio.py repro                    the gate: retrains a ladder run (all SNPs), which must reproduce it
     python snp_ratio.py run <cell> <disease>     trains on the visible GPU, then collects the run
     python snp_ratio.py check <cell> <disease>   the smoke checks of a collected run (re-scores on the GPU)
 D (default data/snp_ratio/deepgp) holds the lists and runs, R (default runs/snp_ratio/deepgp) the aggregates:
@@ -17,6 +18,7 @@ import csv
 import datetime
 import glob
 import json
+import math
 import os
 import pickle
 import shutil
@@ -29,7 +31,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import build_lists as bl  # noqa: E402
-from synthetic_run import declared_gib  # noqa: E402
+from synthetic_run import BACK, KEPT  # noqa: E402
 
 ROOT = "/mnt/sdg/robert/deepwidegp"
 DS = f"{ROOT}/data/datasets/ard30"                     # the study's cell folders are <rung>_<set> here
@@ -40,10 +42,12 @@ RUNGS = {"hm3plus_n13199": 13199, "hm3plus_n26287": 26287, "hm3plus_n53498": 534
          "hm3plus": 215872}
 SETS = ["s629k", "s315k", "s157k", "s79k"]
 SMOKE = ("hm3plus_n13199_s79k", "I10")                # the cheapest cell's first disease
+REPRO = ("hm3plus_n13199", "I10")                     # the ladder run the frozen code must reproduce (CLAUDE.md section 8)
+LADDER, LADDER_R = f"{ROOT}/data/classic_deepgp_ladder", f"{ROOT}/runs/classic_deepgp_ladder"
 WEIGHTS = 458209                                      # the published network's trained weights, whatever its SNPs
 TOL = 1e-6                                            # a re-score must give back the recorded tuning AUROC
-MIN_GIB = 3                                           # the declared memory's floor (CUDA context, whole-row decoding)
-POLL = 10                                             # seconds between GPU memory readings
+SMOKE_PEAK_GIB = 1.3          # the smoke cell's nvidia-smi peak, 1,292 MiB with the CUDA context (GPU test, 30 Nov 2026)
+POLL = 5                                              # seconds between GPU memory readings
 ARGS = ["--dm", "snps_covs", "--exp_name", "final_model", "--snp_embed", "cov", "--final_pool", "atten",
         "--batch_size", "64", "--d_model", "32", "--e_layers", "1", "--dropout", "0.2", "--lr", "7e-4",
         "--n_heads", "4", "--n_fcn", "2", "--l2", "1e-4", "--patience", "10", "--cov_dim", "12",
@@ -115,24 +119,35 @@ def build(threads=8):
 
 
 def gib(cell, disease):
-    with open(f"{lst(cell, disease)}/build_log.json") as f:
-        return max(declared_gib(json.load(f)["per_chrom"]), MIN_GIB)
+    """The GPU memory a run declares to the queue, as nvidia-smi shows it: the smoke cell's measured peak (CUDA context,
+    whole-row decoding and its own few SNPs) plus a fifth more than the measured memory of this run's SNPs at batch 64,
+    rounded up. The number of training people does not change it. Cell "repro": the gate's ladder run."""
+    log = f"{LADDER}/datasets/{REPRO[1]}/{REPRO[0]}" if cell == "repro" else lst(cell, disease)
+    with open(f"{log}/build_log.json") as f:
+        per = json.load(f)["per_chrom"]
+    kib = 64 * (KEPT * sum(per.values()) + BACK * max(per.values()))
+    return math.ceil(SMOKE_PEAK_GIB + 1.2 * kib / 2 ** 20)
 
 
 def gpu_mib(pid):
-    """The GPU memory nvidia-smi shows for a process, in MiB (0 when it holds none)."""
-    out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True).stdout
+    """The GPU memory nvidia-smi shows for a process, in MiB (0 when it holds none, or nvidia-smi does not answer)."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=60).stdout
+    except subprocess.TimeoutExpired:
+        return 0
     return max([int(m) for p, m in (line.split(", ") for line in out.splitlines() if line.strip()) if int(p) == pid] or [0])
 
 
-def train(cell, disease, patience=None):
+def train(cell, disease, patience=None, data_dir=None, w=None):
     """Trains a run from nothing on the visible GPU, as the ladder did (a run cut short starts again); returns its peak
-    GPU memory as nvidia-smi showed it (MiB) and its wall time (s). patience: the GPU test's shorter runs only."""
-    for sp in ("train", "val", "test"):                   # the cell's people, in the cell's order
-        if os.path.realpath(f"{lst(cell, disease)}/samples_{sp}.tsv") != os.path.realpath(f"{DS}/{cell}/samples_{sp}.tsv"):
-            raise RuntimeError(f"{cell}/{disease}: the list's samples_{sp}.tsv is not the cell's")
-    w = work(cell, disease)
+    GPU memory as nvidia-smi showed it (MiB) and its wall time (s). patience: the GPU test's shorter runs only;
+    data_dir and w: another list folder and work folder (the gate), without the cell's checks."""
+    if data_dir is None:
+        for sp in ("train", "val", "test"):               # the cell's people, in the cell's order
+            if os.path.realpath(f"{lst(cell, disease)}/samples_{sp}.tsv") != os.path.realpath(f"{DS}/{cell}/samples_{sp}.tsv"):
+                raise RuntimeError(f"{cell}/{disease}: the list's samples_{sp}.tsv is not the cell's")
+    w = w or work(cell, disease)
     if os.path.exists(w):
         shutil.rmtree(w)
     os.makedirs(w, mode=0o700)
@@ -140,7 +155,7 @@ def train(cell, disease, patience=None):
     if patience is not None:
         args[args.index("--patience") + 1] = str(patience)
     cmd = [sys.executable, f"{bl.bd.REPO}/main_genome.py", "--label", disease, "--labels", disease, "--rd_mode", cell,
-           "--data_dir", f"{D}/datasets", *args]
+           "--data_dir", data_dir or f"{D}/datasets", *args]
     t0, peak = time.time(), 0
     p = subprocess.Popen(cmd, cwd=w, env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"))
     while p.poll() is None:
@@ -201,6 +216,7 @@ def collect(cell, disease, peak_mib, wall_s):
          r["snps"] == b["lead_snps"] == sum(b["per_chrom"].values()) and b["snp_set"] == s),
         (f"the training statistics are not the ladder's alone: {sorted(stats)}",
          len(stats) == 1 and os.path.islink(f"{D}/datasets/stats/{rung}/{stats[0]}")),
+        (f"a peak of {peak_mib} MiB, over the {gib(cell, disease)} GiB declared", peak_mib <= 1024 * gib(cell, disease)),
     ] if not ok]
     if problems:
         raise RuntimeError(f"{cell}/{disease}: " + "; ".join(problems))
@@ -225,6 +241,57 @@ def collect(cell, disease, peak_mib, wall_s):
         json.dump(out, f, indent=1)
     os.replace(record(cell, disease) + ".tmp", record(cell, disease))
     return out
+
+
+def repro():
+    """The gate (CLAUDE.md section 8): the ladder's run hm3plus_n13199/I10 (all SNPs, seed 1) retrained with this code
+    and the ladder's settings, from a copy of the ladder's list with its training statistics linked, in D/repro_n13199;
+    never over the ladder's records. Its tuning AUROC must equal the ladder's recorded one within TOL, with the ladder's
+    statistics and within the memory declared (a list of 35,000 SNPs, so it also tests the declaration). Writes both, and
+    the two runs' checks side by side, to R/repro_n13199/; prints a summary; True if it reproduces."""
+    rung, disease = REPRO
+    src, base, out = f"{LADDER}/datasets/{disease}/{rung}", f"{D}/repro_n13199", f"{R}/repro_n13199"
+    d, stats = f"{base}/datasets/{disease}/{rung}", f"{base}/datasets/stats/{rung}"
+    if os.path.exists(base):
+        shutil.rmtree(base)                                # a gate cut short starts again
+    os.makedirs(d, mode=0o700)
+    os.makedirs(stats, mode=0o700)
+    bl.link_ladder_stats(stats, rung)
+    with open(f"{src}/store.json") as f:
+        spec = json.load(f)
+    with open(f"{d}/store.json", "w") as f:
+        json.dump({**spec, "stats_dir": stats}, f, indent=1)
+    shutil.copyfile(f"{src}/snps.npz", f"{d}/snps.npz")
+    for sp in ("train", "val", "test"):
+        os.symlink(os.path.realpath(f"{src}/samples_{sp}.tsv"), f"{d}/samples_{sp}.tsv")
+    peak, wall = train(rung, disease, data_dir=f"{base}/datasets", w=f"{base}/work")
+    tail = f"DeepGP_snps_covs/{disease}/final_model"
+    with open(f"{base}/work/DeepGP/results/{tail}/results.json") as f:
+        r = json.load(f)
+    with open(f"{LADDER_R}/results/{rung}__{disease}.json") as f:
+        want = json.load(f)
+    mine, theirs = checks(f"{base}/work/DeepGP/logs/{tail}"), checks(f"{LADDER}/work/{rung}/{disease}/DeepGP/logs/{tail}")
+    by_step = {row["step"]: row["tuning_auroc"] for row in theirs}
+    side = [{"step": row["step"], "tuning_auroc": row["tuning_auroc"], "ladder_tuning_auroc": by_step.get(row["step"])}
+            for row in mine]
+    differ = [row["step"] for row in side if row["tuning_auroc"] != row["ladder_tuning_auroc"]]
+    summary = {"run": f"{rung}/{disease}, all SNPs, seed 1", "recorded": want["val_auroc"], "retrained": r["val_auroc"],
+               "difference": abs(r["val_auroc"] - want["val_auroc"]), "tolerance": TOL,
+               "reproduced": abs(r["val_auroc"] - want["val_auroc"]) <= TOL, "steps": r["steps"],
+               "ladder_steps": want["steps"], "snps": r["snps"], "ladder_snps": want["snps"],
+               "first_check_that_differs": differ[0] if differ else None,
+               "ladder_statistics": os.listdir(stats) == [os.path.basename(p) for p in glob.glob(f"{bl.LADDER_STATS}/{rung}/*.npz")],
+               "gpu_peak_mib": peak, "declared_gib": gib("repro", None), "wall_s": round(wall, 1)}
+    summary["within_declared"] = peak <= 1024 * summary["declared_gib"]
+    os.makedirs(out, exist_ok=True)
+    with open(f"{out}/checks.csv", "w", newline="") as f:
+        wr = csv.DictWriter(f, fieldnames=list(side[0]))
+        wr.writeheader()
+        wr.writerows(side)
+    with open(f"{out}/results.json", "w") as f:
+        json.dump(summary, f, indent=1)
+    print(json.dumps(summary), flush=True)
+    return summary["reproduced"] and summary["ladder_statistics"] and summary["within_declared"]
 
 
 def rescore(ckpt):
@@ -290,7 +357,7 @@ def check(cell, disease):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["order", "build", "gib", "run", "check"])
+    ap.add_argument("step", choices=["order", "build", "gib", "repro", "run", "check"])
     ap.add_argument("cell", nargs="?")
     ap.add_argument("disease", nargs="?")
     ap.add_argument("--threads", type=int, default=8, help="plink2's threads for the clumping")
@@ -301,6 +368,8 @@ def main(argv=None):
         build(a.threads)
     elif a.step == "gib":
         print(gib(a.cell, a.disease), flush=True)
+    elif a.step == "repro":
+        sys.exit(0 if repro() else 1)
     elif a.step == "run":
         out = collect(a.cell, a.disease, *train(a.cell, a.disease))
         print(f"done: tuning AUROC {out['val_auroc']:.4f}; {out['snps_used']:,} of {out['snps_entered']:,} SNPs; "
