@@ -1,6 +1,7 @@
 #!/bin/bash
 # Classic DeepGP in the SNPs-per-person study (methods.md, "SNPs-per-person study"): 600 runs, cheapest cell first
-# (snp_ratio.py order). The SNP lists are built in the background (CPU, 8 threads), in that order. First a gate
+# (snp_ratio.py order). The SNP lists are built in the background (CPU, 8 threads), in that order, by one builder at a
+# time (a lock in D): it outlives a chain that stops early, and a relaunch leaves it running. First a gate
 # (CLAUDE.md section 8): one ladder run, retrained with this code, must reproduce its recorded tuning AUROC within 1e-6
 # (snp_ratio.py repro); if it does not, no cell starts and FAILED holds both values. Each run then waits for its
 # cell folder (<DS>/<cell>/build_log.json) and its list, and for /mnt/sdg to keep 200 GB free; it then takes a card in
@@ -107,15 +108,19 @@ if [ ${#RUNS[@]} -eq 0 ]; then note "not started: no runs listed"; echo "exit 1 
 rm -rf "${R:?}/claims"
 mkdir "$R/claims"
 note "chain start (pid $$): ${#RUNS[@]} runs, $WORKERS workers, code $CODE"
-rm -f "$D/lists.failed"
-{ "$PY" "$HERE/snp_ratio.py" build >> "$R/logs/lists.log" 2>&1 && touch "$D/lists.done" || touch "$D/lists.failed"; } &
+(
+  flock -n 8 || exit 0                                   # a builder is already running
+  rm -f "$D/lists.failed"
+  "$PY" "$HERE/snp_ratio.py" build && touch "$D/lists.done" || touch "$D/lists.failed"
+) 8> "$D/.build.lock" 9>&- >> "$R/logs/lists.log" 2>&1 &
+pids=()
 if wait_until "waits for $QREADY" test -e "$QREADY" && { . "$QREADY"; gate; }; then
   worker 1 &
-  first=$!
-  until [ -f "$R/smoke.done" ] || [ -f "$R/FAILED" ] || ! kill -0 "$first" 2> /dev/null; do sleep "$WAIT"; done
-  if [ -f "$R/smoke.done" ]; then for k in $(seq 2 "$WORKERS"); do worker "$k" & done; fi
+  pids+=($!)
+  until [ -f "$R/smoke.done" ] || [ -f "$R/FAILED" ] || ! kill -0 "${pids[0]}" 2> /dev/null; do sleep "$WAIT"; done
+  if [ -f "$R/smoke.done" ]; then for k in $(seq 2 "$WORKERS"); do worker "$k" & pids+=($!); done; fi
 fi
-wait
+[ ${#pids[@]} -gt 0 ] && wait "${pids[@]}"               # the workers; the list builder may go on alone
 n=0
 for run in "${RUNS[@]}"; do [ -f "$R/${run% *}/${run#* }.json" ] && n=$((n + 1)); done
 if [ -f "$R/FAILED" ] || [ "$n" -lt ${#RUNS[@]} ]; then note "chain ended: $n of ${#RUNS[@]} runs collected"; s=1

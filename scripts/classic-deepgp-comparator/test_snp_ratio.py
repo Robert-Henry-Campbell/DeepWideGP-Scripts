@@ -419,7 +419,7 @@ RUNS = [("hm3plus_n13199_s79k", "I10"), ("hm3plus_n13199_s79k", "E78"), ("hm3plu
         ("hm3plus_n26287_s79k", "E78"), ("hm3plus_n13199_s157k", "I10")]
 
 FAKE = r'''
-import json, os, sys
+import json, os, sys, time
 step, R, D = sys.argv[1], os.environ["R"], os.environ["D"]
 RUNS = %r
 def log(m):
@@ -427,6 +427,8 @@ def log(m):
 if step == "order":
     print("\n".join(f"{c} {d}" for c, d in RUNS))
 elif step == "build":
+    open(os.path.join(R, "builds.log"), "a").write("build\n")
+    time.sleep(float(os.environ.get("BUILD_SLEEP", "0")))
     for c, d in RUNS:
         if os.environ.get("BUILD_FAIL") == f"{c}:{d}":
             sys.exit(2)
@@ -483,6 +485,13 @@ def chain(tmp_path):
     return go, R, D, DS, tmp_path
 
 
+def wait_for_file(path, timeout=30):
+    t0 = time.time()
+    while time.time() - t0 < timeout and not path.exists():
+        time.sleep(0.1)
+    return path.exists()
+
+
 def wait_for_line(path, text, timeout=30):
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -507,7 +516,7 @@ def test_one_worker_runs_the_smoke_run_and_its_checks_first_then_every_run_in_or
     takes = [l.split() for l in q if l.startswith("take ")]
     assert len(takes) == 6 and all(t[1] == "snpratio_deepgp" and t[4] == "3" for t in takes)
     assert [t[3] for t in takes] == ["7"] + ["5"] * 5                   # each declares its own memory
-    assert sum(l.startswith("release") for l in q) == 6 and (D / "lists.done").exists()
+    assert sum(l.startswith("release") for l in q) == 6 and wait_for_file(D / "lists.done")
 
 
 def test_several_workers_run_each_once_and_a_relaunch_runs_nothing_more(chain):
@@ -556,6 +565,18 @@ def test_a_failed_reproduction_starts_no_cell_and_runs_again_on_relaunch(chain):
     assert code == 0 and order[:2] == ["repro", "repro"] and (R / "repro.done").exists()
     code, order2, _ = go(3)
     assert code == 0 and order2 == order                                 # passed once: not run again
+
+
+def test_the_list_builder_outlives_a_stopped_chain_and_never_runs_twice(chain):
+    go, R, D, _, _ = chain
+    t0 = time.time()
+    code, _, log = go(1, REPRO_EXIT="1", BUILD_SLEEP="8")
+    assert code == 1 and log[-1].startswith("exit 1 at ") and time.time() - t0 < 6    # it did not wait for the lists
+    assert not (D / "lists.done").exists()
+    (R / "FAILED").unlink()
+    code, _, _ = go(1, REPRO_EXIT="1")                                   # relaunched while the first builder works
+    assert code == 1 and (R / "builds.log").read_text().splitlines() == ["build"]
+    assert wait_for_file(D / "lists.done") and not (D / "lists.failed").exists()
 
 
 def test_runs_wait_for_their_cell_folder(chain):
