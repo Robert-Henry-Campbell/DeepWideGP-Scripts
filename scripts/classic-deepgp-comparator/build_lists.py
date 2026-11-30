@@ -4,7 +4,9 @@ disease (the PGI arm's), p <= 0.05, clumped at r2 0.7 within 500 kb on the LD pa
 the SNPs; each SNP's sign turns its dosage into the risk allele's (log odds ratio > 0). Writes
 <out>/<disease>/<rung>/{store.json, snps.npz, build_log.json} and links the rung's sample tables; the training SNP
 statistics are shared per rung in <out>/stats/<rung>. Prints aggregates only. Resumes: finished cells are skipped.
-synthetic_cell() does the same for a trait of a synthetic dataset; synthetic_run.py calls it as each run starts.
+With a pruned SNP set (the SNPs-per-person study, snp_ratio.py) the GWAS is cut to the set before the clumping and the
+folder is <out>/<disease>/<rung>_<set>. synthetic_cell() does the same for a trait of a synthetic dataset;
+synthetic_run.py calls it as each run starts.
 Usage: python build_lists.py --out <dir> [--rungs ...] [--diseases ...] [--threads 8]"""
 import argparse
 import glob
@@ -49,15 +51,29 @@ def risk_list(lead_ids, ss, variants):
     return out, n_neg
 
 
-def build_cell(out, disease, rung, store, variants, threads, tables=None):
-    d = os.path.join(out, disease, rung)
+LADDER_STATS = f"{bd.DATA}/classic_deepgp_ladder/datasets/stats"     # the real ladder's cached training statistics
+
+
+def link_ladder_stats(stats, rung):
+    """Link the real ladder's cached training statistics of a rung into a statistics folder: the same store and people."""
+    for f in glob.glob(os.path.join(LADDER_STATS, rung, "snp_stats_train_*.npz")):
+        if not os.path.lexists(os.path.join(stats, os.path.basename(f))):
+            os.symlink(f, os.path.join(stats, os.path.basename(f)))
+
+
+def build_cell(out, disease, rung, store, variants, threads, tables=None, snp_set=None):
+    """One cell's list. snp_set: (name, ids) of a pruned set; the GWAS is cut to it before the clumping, the rung's
+    statistics are the ladder's, and the clumping's files are removed once the list is written."""
+    d = os.path.join(out, disease, rung if snp_set is None else f"{rung}_{snp_set[0]}")
     if os.path.exists(os.path.join(d, "build_log.json")):
         return None
     os.makedirs(d, mode=0o700, exist_ok=True)
     work = os.path.join(out, "clump")
     os.makedirs(work, mode=0o700, exist_ok=True)
     t0 = time.time()
-    ids, counts, _ = bd.leads(rung, [disease], f"ladder_{disease}", work, threads, P_MAX, True, R2, KB)
+    name = f"ladder_{disease}" if snp_set is None else f"{snp_set[0]}_{disease}"
+    ids, counts, _ = bd.leads(rung, [disease], name, work, threads, P_MAX, True, R2, KB,
+                              keep=None if snp_set is None else snp_set[1])
     ss = pd.read_csv(f"{bd.DATA}/pgi/gwas_sumstats/{rung}/{disease}.sumstats.tsv.gz", sep="\t",
                      usecols=["SNP", "A1", "A2", "BETA"], dtype={"SNP": str})
     lst, n_neg = risk_list(ids, ss, variants)
@@ -75,14 +91,16 @@ def build_cell(out, disease, rung, store, variants, threads, tables=None):
     log = {**counts, "snps_turned_to_ref": n_neg, "selection": f"p <= {P_MAX:g}, clumped at r2 {R2:g} within {KB} kb",
            "per_chrom": {k[4:]: int(len(v)) for k, v in lst.items() if k.startswith("idx_")},
            "seconds": round(time.time() - t0, 1)}
+    if snp_set is not None:
+        link_ladder_stats(stats, rung)
+        log["snp_set"] = snp_set[0]
+        for f in (f"{rung}_{name}_p.tsv", f"{rung}_{name}.clumps", f"{rung}_{name}.log"):
+            os.remove(os.path.join(work, f))
     json.dump(log, open(os.path.join(d, "build_log.json"), "w"), indent=1)
     for f in os.listdir(d):
         if not os.path.islink(os.path.join(d, f)):
             os.chmod(os.path.join(d, f), 0o600)
     return log
-
-
-LADDER_STATS = f"{bd.DATA}/classic_deepgp_ladder/datasets/stats"     # the real ladder's cached training statistics
 
 
 def synthetic_gwas(path):
@@ -140,9 +158,7 @@ def synthetic_cell(out, trait, src, variants, threads=8):
     stats = os.path.join(out, "stats", name)
     os.makedirs(stats, mode=0o700, exist_ok=True)
     if name.startswith("realtrain_"):
-        for f in glob.glob(os.path.join(LADDER_STATS, name[len("realtrain_"):], "snp_stats_train_*.npz")):
-            if not os.path.lexists(os.path.join(stats, os.path.basename(f))):
-                os.symlink(f, os.path.join(stats, os.path.basename(f)))
+        link_ladder_stats(stats, name[len("realtrain_"):])
     with open(os.path.join(d, "store.json"), "w") as f:
         json.dump({**spec, "pos_mode": "pos", "snps": "snps.npz", "stats_dir": stats}, f, indent=1)
     per = {k[4:]: int(len(v)) for k, v in lst.items() if k.startswith("idx_")}

@@ -103,17 +103,21 @@ def selection_rule(p_max, clump, r2=R2, kb=KB):
     return f"p <= {p_max:g} in any disease's GWAS, " + (f"clumped once on the smallest p (r2 {r2:g}, {kb} kb)" if clump else "not clumped")
 
 
-def leads(rung, diseases, name, workdir, threads, p_max=P_MAX, clump=True, r2=R2, kb=KB):
+def leads(rung, diseases, name, workdir, threads, p_max=P_MAX, clump=True, r2=R2, kb=KB, keep=None):
     """The selected SNPs of one training size, from each SNP's smallest p over the diseases' GWAS (one disease:
     that GWAS). Clumped: plink2's leads on the LD panel; with --clump-p1 p_max and --clump-p2 1 they are the leads
     that the greedy clumping of all SNPs gives (as the PGI arm's C+T), kept where p <= p_max. Not clumped: every
-    SNP with p <= p_max."""
+    SNP with p <= p_max. keep: a SNP set (ids, every one tested); the GWAS rows are cut to it before anything else."""
     tables = []
     for d in diseases:
         t = pd.read_csv(f"{DATA}/pgi/gwas_sumstats/{rung}/{d}.sumstats.tsv.gz", sep="\t",
                         usecols=["CHR", "SNP", "P"], dtype={"SNP": str, "CHR": str})
         if t["SNP"].duplicated().any():
             raise ValueError(f"{rung} {d}: repeated SNP ids in the summary statistics")
+        if keep is not None:
+            t = t[t["SNP"].isin(list(keep))]
+            if len(t) != len(keep):
+                raise ValueError(f"{rung} {d}: {len(keep) - len(t)} SNPs of the set are not in the summary statistics")
         tables.append(t)
     n_tested = len(tables[0])
     ss = min_p([t[["SNP", "P"]] for t in tables])

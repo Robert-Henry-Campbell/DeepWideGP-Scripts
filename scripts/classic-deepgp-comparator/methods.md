@@ -307,3 +307,38 @@ traits whose floor and linear ceiling are known, up to 6.9 million people?
   cross-entropy is on the population scale; this leaves AUROC unchanged.
 - **What this changes.** The network's input grows with the rung, about fivefold from the smallest to the largest, so
   training size and input size rise together along this ladder.
+
+## SNPs-per-person study (Robert, 30 November 2026)
+
+**Question.** At a fixed number of training people, how does the published network's tuning AUROC change with the
+number of SNPs it is offered? The study's design is shared by every model (plan `snp-ratio-study.md`).
+
+- **Data.** The five rungs of the ladder crossed with four nested subsets of the 1,258,200 HapMap3+ SNPs, pruned for LD
+  on genotypes alone (pairwise r² on the 20,000-person LD panel, 500 kb windows, each subset pruned from the previous):
+  630,127 SNPs (r² 0.77), 313,540 (0.31), 157,808 (0.11) and 79,027 (0.03). That gives 20 new cells and, one model per
+  disease, 600 runs with seed 1. The all-SNP column is the ladder above, not rerun.
+- **What changes: the paper's SNP rule is applied inside the subset.** Each run uses its rung's own GWAS of the disease,
+  as on the ladder (no new GWAS), cut to the subset's SNPs before the selection: p ≤ 0.05, clumped at r² 0.7 within
+  500 kb on the LD panel, each SNP signed to count its risk allele. Cutting before the clumping lets a SNP of the subset
+  lead its own clump when the SNP that led it on the ladder was pruned away; cutting after would drop that signal. The
+  three smaller subsets were pruned below r² 0.7, so there the clumping removes nothing and a run's SNPs are the
+  subset's SNPs with p ≤ 0.05 (checked exactly for E11 at 13,199 people on the 79,027-SNP subset). Only the
+  630,127-SNP subset is thinned further.
+- **Everything else is the ladder's,** with the same code: the network and the type 2 diabetes settings, standardisation
+  with the rung's training statistics, half-case batches, checks every 300 batches on the 20,000 tuning people, stopping
+  after 10 checks without improvement or at 30 epochs, the best check kept.
+- **Genotypes** are read from the full HapMap3+ store as on the ladder, and only the selected SNPs reach the network. The
+  network's input is therefore the ladder's for those SNPs, with base-pair positions in its positional code. The study's
+  per-subset genotype stores hold the same genotypes but record each SNP's index rather than its position, which would
+  have changed that input.
+- **Recorded for every run:** the SNPs offered (the subset's size) and used (the run's selection); the trained weights,
+  458,209 whatever the selection, since the network's size does not depend on its number of SNPs; and, separately, the
+  fixed numbers fitted outside training, three per SNP used (the risk-allele sign from the GWAS, and the training mean
+  and standard deviation of the dosage). Tuning loss and AUROC are kept at every check, with the step, people seen and
+  time.
+- **Checks.** Every run's saved tuning predictions must give its recorded AUROC, and re-scoring its best checkpoint must
+  give the AUROC logged at that check within 10⁻⁶. The first run, the cheapest cell (13,199 people, 79,027 SNPs) for
+  I10, is a smoke run: before the others start, its SNPs must all lie in the subset, its counts and weights must be
+  recorded, and a fresh process re-scoring its best checkpoint must give back its tuning AUROC within 10⁻⁶.
+- **Order.** Cells run cheapest first, by people × SNPs offered, through the study's priority lane of the shared GPU
+  queue.
