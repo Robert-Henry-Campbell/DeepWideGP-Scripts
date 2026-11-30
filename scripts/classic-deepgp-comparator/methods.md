@@ -291,11 +291,16 @@ traits whose floor and linear ceiling are known, up to 6.9 million people?
   summaries, never on single SNPs.
 - **Network, settings and batches.** As on the real ladder: the paper's type 2 diabetes configuration and half-case
   batches.
-- **Stopping.** Validation every 300 batches on the first 50,000 synthetic tuning people, as on the real ladder. The
-  paper's rule (10 checks without a new best, at most 30 passes) may end a run only after one full pass over the
-  training people (Robert's rule for every synthetic model). In half-case batches a pass shows every non-case once and
-  every case about 11 times. The best check over the whole run is kept. The floor lengthens runs from 215,872 people
-  upward: one pass is about 6,200 batches there and 197,800 at 6,907,904.
+- **Stopping.** Tuning checks on the first 50,000 synthetic tuning people, every 300 batches for the first 12,000
+  batches, as on the real ladder, then every 3,000. A run stops at the first check that comes 3,000 batches or more
+  after its best check (the paper's 10 checks of 300 batches), at most 30 passes, but not before one full pass over the
+  training people (the rule for every synthetic model). In half-case batches a pass shows every non-case once and every
+  case about 11 times. The best check over the whole run is kept. The floor lengthens runs from 215,872 people upward:
+  one pass is about 6,200 batches there and 197,800 at 6,907,904.
+  - **A departure from the paper after 12,000 batches.** The paper's code checks every 300 batches throughout. At the
+    larger rungs that would spend about half of each run scoring the tuning people. On the real ladder's 150 runs the
+    best check fell at a median of 2,100 batches and never later than 11,700. Replayed on their per-check records, the
+    sparser schedule keeps every run's best check, and the stopping rule ends each run where the paper's did.
 - **Scoring.** The chosen model must reproduce its tuning score when re-scored. It is then scored on all 500,000
   synthetic tuning people and on the 20,000 real tuning participants, against the floor and the linear ceiling. Its
   logits are moved from the half-case batches to the training prevalence, adding log(π/(1 − π)), so that its

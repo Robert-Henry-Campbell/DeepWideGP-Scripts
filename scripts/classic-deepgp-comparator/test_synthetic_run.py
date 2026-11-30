@@ -148,6 +148,7 @@ def test_the_settings_are_the_papers_type_2_diabetes_ones_with_the_synthetic_rul
                                                          "--dropout": "0.2", "--lr": "7e-4", "--n_heads": "4",
                                                          "--n_fcn": "2", "--l2": "1e-4", "--patience": "10"}
     assert (a["--cov_dim"], a["--min_passes"], a["--seed"], a["--snp_stats"]) == ("2", "1", "1", "train")
+    assert (a["--sparse_checks_after"], a["--sparse_check_every"]) == ("12000", "3000")       # Robert, 30 Nov 2026
 
 
 def test_select_only_builds_the_list_and_prints_the_memory_to_declare_without_training(fakes, tmp_path, capsys):

@@ -3,7 +3,8 @@ from its own rung's GWAS by the paper's rule (build_lists.synthetic_cell; a list
 then trains with synthgp's data module, which reads real participants from the genotype store and assembles generated
 people as their batches are drawn. The chosen model is re-scored on the tuning people it was chosen by, which must
 reproduce its record, and scored on the synthetic and real tuning cohorts (score_genome.py); synthgp.evaluate sets those
-scores against the floor and the linear ceiling. Settings: ARGS below (the paper's type 2 diabetes settings, seed 1).
+scores against the floor and the linear ceiling. Settings: ARGS below (the paper's type 2 diabetes settings, seed 1;
+tuning checks every 300 batches up to 12,000, then every 3,000; at least one full pass).
 
 Runs on the GPU it is given, with DEEPWIDEGP_REPO naming the DeepWideGP copy to use and that copy's synthetic-data
 folder on PYTHONPATH (synthetic_chain.sh sets both). --select_only builds the list without a GPU and prints, last, the
@@ -32,7 +33,8 @@ import build_lists as bl  # noqa: E402
 ARGS = ["--dm", "snps_covs", "--exp_name", "final_model", "--snp_embed", "cov", "--final_pool", "atten",
         "--batch_size", "64", "--d_model", "32", "--e_layers", "1", "--dropout", "0.2", "--lr", "7e-4",
         "--n_heads", "4", "--n_fcn", "2", "--l2", "1e-4", "--patience", "10", "--cov_dim", "2",
-        "--snp_stats", "train", "--balanced_batches", "--min_passes", "1", "--seed", "1", "--num_workers", "4"]
+        "--snp_stats", "train", "--balanced_batches", "--min_passes", "1", "--sparse_checks_after", "12000",
+        "--sparse_check_every", "3000", "--seed", "1", "--num_workers", "4"]
 COHORTS = ["synval", "realval"]          # all 500,000 synthetic tuning people; the 20,000 real tuning participants
 KEPT, BACK = 1.7, 4.35   # GPU KiB per person and SNP at width 32, one block (measured 10-11 Nov 2026): kept for the
                          # backward pass over every chromosome, and for the one chromosome being back-propagated
