@@ -146,3 +146,32 @@ def test_a_selection_that_gives_no_memory_figure_fails_before_taking_a_card(chai
     assert code == 1 and "FAILED choosing the SNPs of realtrain_hm3plus_n26287/additive" in (R / "FAILED").read_text()
     assert [o.split()[0] for o in order[1:]] == ORDER[:3]
     assert sum(l.startswith("take deepgp") for l in (R / "queue.log").read_text().splitlines()) == 3
+
+
+QUEUE = pathlib.Path("/mnt/sdg/robert/deepwidegp/runs/gpu_queue/queue.sh")
+NVSMI = r'''#!/bin/bash
+case "$*" in
+  *query-compute-apps*) exit 0 ;;                                             # no compute process anywhere
+  *query-gpu=index,uuid,memory.used,memory.total*) echo "0, GPU-aaaa, 0, 49140"; echo "1, GPU-bbbb, 0, 49140" ;;
+esac
+'''
+
+
+@pytest.mark.skipif(not QUEUE.exists(), reason="the shared queue helper is not here")
+def test_the_chain_runs_through_the_real_shared_queue(chain, tmp_path):
+    """The shared helper itself (packing version), with two empty stand-in cards and no wait: every run gets a slot
+    with its declared GiB and the chain's cores, and frees it."""
+    go, R, _ = chain
+    shutil.copy(QUEUE, tmp_path / "code" / "gpu_queue" / "queue.sh")
+    (tmp_path / "nvsmi").write_text(NVSMI)
+    (tmp_path / "nvsmi").chmod(0o755)
+    (tmp_path / "q").mkdir()
+    (tmp_path / "q" / "GO").write_text("")                                     # no WideDeepGP-snp chain to wait for
+    code, order, log = go(2, NVSMI=str(tmp_path / "nvsmi"), QDIR=str(tmp_path / "q"), QUIET_S="0", REUSE_S="0", POLL="1")
+    runs = [o.split() for o in order if not o.startswith("check")]
+    assert code == 0 and sorted(r[0] for r in runs) == sorted(ORDER), log[-5:]
+    assert {r[1] for r in runs} <= {"gpu=0", "gpu=1"}
+    takes = sorted(l.split("deepgp takes GPU ")[1].split(" ", 1)[1] for l in log if "deepgp takes GPU " in l)
+    assert takes == sorted(f"({7 + len(c.split(':')[0]) % 3} GiB, 5 cores)" for c in ORDER)      # each run's own figure
+    for f in (tmp_path / "q").glob("gpu*.s*.lock"):                           # every slot free again
+        assert subprocess.run(["flock", "-n", "-s", str(f), "true"]).returncode == 0
