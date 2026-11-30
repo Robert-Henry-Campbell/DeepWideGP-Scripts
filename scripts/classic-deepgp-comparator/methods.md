@@ -266,3 +266,41 @@ and sat at the covariate floor.
 - **Scoring.** Each run's tuning AUROC and predictions are kept. The comparison with covariates alone and with the
   PGIs follows the shared protocol (`PGI/methods.md` section 6). The locked test set is scored once, with the other
   arms, at the end.
+
+## Synthetic ladder (Robert, 30 November 2026)
+
+**Question.** How does the published network, with the real ladder's settings, scale with training size on synthetic
+traits whose floor and linear ceiling are known, up to 13.8 million people?
+
+- **Data.** World r2 of the synthetic study (`synthetic-data/methods.md`): synthetic phenotypes on HapMap3+ genotypes.
+  The five real-sized rungs are the real ladder's training participants with the world's labels. Six fixed cohorts
+  follow, of 431,744 to 13,815,808 people: the 215,872 real training participants and then people generated as mosaics
+  of them. Traits: additive, average non-additive and high non-additive on all 11 rungs, and dominance, epistasis,
+  gene-by-sex and gene-by-age on the 1,726,976 rung only. One model per trait: 37 runs, seed 1.
+- **SNPs.** The paper's rule on each rung's own GWAS of the trait (the synthetic study's logistic score test, adjusted
+  for year of birth and sex): p ≤ 0.05, clumped at r² 0.7 within 500 kb on the 20,000-person LD panel. Each SNP counts
+  its risk allele, from the sign of its effect. P is taken from Z, because it underflows to zero for the strongest SNPs
+  of the largest rungs. Read the same way, a real rung's GWAS gives the real ladder's list exactly. Each run picks its
+  list as it starts. The lists hold about 35,000 SNPs at the smallest rung, 45,000 at 215,872, 93,000–97,000 at
+  1,726,976 and 216,000–223,000 at 13,815,808; the high non-additive trait's list is the longest at each rung.
+- **Genotypes.** Real participants are read as stored. Generated people are assembled from their founders' segments
+  as their batches are drawn, so none are stored. Dosages are standardised with the training founders' statistics,
+  which at the real-sized rungs are the real ladder's.
+- **Covariates.** Year of birth and sex only, as for every model in the synthetic study. They enter the network as one
+  more input beside the 22 chromosome summaries, so gene-by-sex and gene-by-age effects can act only on those
+  summaries, never on single SNPs.
+- **Network, settings and batches.** As on the real ladder: the paper's type 2 diabetes configuration and half-case
+  batches.
+- **Stopping.** Validation every 300 batches on the first 50,000 synthetic tuning people, as on the real ladder. The
+  paper's rule (10 checks without a new best, at most 30 passes) may end a run only after one full pass over the
+  training people (Robert's rule for every synthetic model). In half-case batches a pass shows every non-case once and
+  every case about 11 times. The best check over the whole run is kept. The floor lengthens runs from 215,872 people
+  upward: one pass is about 6,200 batches there and 395,700 at 13,815,808.
+- **Scoring.** The chosen model must reproduce its tuning score when re-scored. It is then scored on all 500,000
+  synthetic tuning people and on the 20,000 real tuning participants, against the floor and the linear ceiling. Its
+  logits are moved from the half-case batches to the training prevalence, adding log(π/(1 − π)), so that its
+  cross-entropy is on the population scale; this leaves AUROC unchanged.
+- **What this changes.** The input grows with the rung, about sixfold from the smallest to the largest. Checking 50,000
+  people every 300 batches costs about as much as the training at the largest rungs. The runs are expected to take about
+  1,400 GPU-hours in all, about 11 days for each run at the top rung (estimate from measured step and loader speeds;
+  not yet run).

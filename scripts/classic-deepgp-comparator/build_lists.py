@@ -4,15 +4,19 @@ disease (the PGI arm's), p <= 0.05, clumped at r2 0.7 within 500 kb on the LD pa
 the SNPs; each SNP's sign turns its dosage into the risk allele's (log odds ratio > 0). Writes
 <out>/<disease>/<rung>/{store.json, snps.npz, build_log.json} and links the rung's sample tables; the training SNP
 statistics are shared per rung in <out>/stats/<rung>. Prints aggregates only. Resumes: finished cells are skipped.
+synthetic_cell() does the same for a trait of a synthetic dataset; synthetic_run.py calls it as each run starts.
 Usage: python build_lists.py --out <dir> [--rungs ...] [--diseases ...] [--threads 8]"""
 import argparse
+import glob
 import json
 import os
+import subprocess
 import sys
 import time
 
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import build_datasets as bd                                         # leads(), the comparator's clumping
@@ -72,6 +76,81 @@ def build_cell(out, disease, rung, store, variants, threads, tables=None):
            "per_chrom": {k[4:]: int(len(v)) for k, v in lst.items() if k.startswith("idx_")},
            "seconds": round(time.time() - t0, 1)}
     json.dump(log, open(os.path.join(d, "build_log.json"), "w"), indent=1)
+    for f in os.listdir(d):
+        if not os.path.islink(os.path.join(d, f)):
+            os.chmod(os.path.join(d, f), 0o600)
+    return log
+
+
+LADDER_STATS = f"{bd.DATA}/classic_deepgp_ladder/datasets/stats"     # the real ladder's cached training statistics
+
+
+def synthetic_gwas(path):
+    """A synthetic rung's GWAS (synthgp.gwas; A1 is the store's ALT) with -log10 p from Z: P underflows to 0 for the
+    strongest SNPs of the largest rungs, Z does not."""
+    ss = pd.read_csv(path, sep="\t", usecols=["SNP", "A1", "A2", "BETA", "Z"], dtype={"SNP": str, "A1": str, "A2": str})
+    if ss["SNP"].duplicated().any() or ss[["BETA", "Z"]].isna().any().any():
+        raise ValueError(f"{path}: repeated SNPs or missing statistics")
+    ss["NLOG10P"] = -(np.log(2.0) + norm.logsf(np.abs(ss["Z"].to_numpy(float)))) / np.log(10.0)
+    return ss
+
+
+def clump_log10(ss, out, threads):
+    """bd.leads' clumping (index SNPs at p <= P_MAX, any SNP may join a clump, r2 R2 within KB on the LD panel), read
+    on -log10 p. Returns the lead IDs; plink2's files are removed, except when it fails."""
+    inp, floor = f"{out}_p.tsv", -np.log10(P_MAX)
+    ss[["SNP", "NLOG10P"]].to_csv(inp, sep="\t", index=False, float_format="%.17g")
+    cmd = [bd.PLINK2, "--bfile", bd.PANEL, "--clump", "cols=chrom", inp, "--clump-log10", "input-only",
+           "--clump-id-field", "SNP", "--clump-p-field", "NLOG10P", "--clump-log10-p1", repr(floor),
+           "--clump-log10-p2", "0", "--clump-r2", f"{R2:g}", "--clump-kb", str(KB), "--threads", str(threads),
+           "--memory", "8000", "--out", out]
+    r = subprocess.run(cmd, env=dict(os.environ, OMP_NUM_THREADS="1"), capture_output=True, text=True)
+    if r.returncode != 0 or os.path.exists(f"{out}.clumps.missing_id"):
+        raise RuntimeError(f"plink2 --clump failed or missed SNPs in the panel (exit {r.returncode}); see {out}.log")
+    ids = pd.read_csv(f"{out}.clumps", sep="\t", usecols=["ID"], dtype={"ID": str})["ID"].to_numpy()
+    if len(set(ids)) != len(ids) or not np.all(ss.set_index("SNP")["NLOG10P"].reindex(ids).to_numpy() >= floor):
+        raise RuntimeError(f"plink2's leads are not distinct SNPs with p <= {P_MAX:g}")
+    for f in (inp, f"{out}.clumps", f"{out}.log"):
+        os.remove(f)
+    return set(ids)
+
+
+def synthetic_cell(out, trait, src, variants, threads=8):
+    """build_cell for one trait of a synthetic dataset (src: <world>/<dataset>, whose people synthgp's data module
+    reads or assembles): the SNPs by the paper's rule from the rung's own GWAS of the trait (store.json "gwas"); the
+    dataset's store.json kept, with the list and base-pair positions added, and its tables linked. A real-sized rung's
+    training people are the real ladder's, in the same order, so its statistics folder links that rung's cache."""
+    name = os.path.basename(os.path.normpath(src))
+    d = os.path.join(out, trait, name)
+    if os.path.exists(os.path.join(d, "build_log.json")):
+        return None
+    with open(os.path.join(src, "store.json")) as f:
+        spec = json.load(f)
+    if trait not in spec["labels"]:
+        raise KeyError(f"{trait} is not a trait of {src}")
+    gwas = os.path.join(spec["synthetic"], "gwas", spec["gwas"], f"{trait}.sumstats.tsv.gz")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    t0 = time.time()
+    ss = synthetic_gwas(gwas)
+    lst, n_neg = risk_list(clump_log10(ss, os.path.join(d, "clump"), threads), ss, variants)
+    np.savez(os.path.join(d, "snps.npz"), **lst)
+    for f in sorted(os.listdir(src)):
+        if f.startswith("samples_") and f.endswith(".tsv") and not os.path.lexists(os.path.join(d, f)):
+            os.symlink(os.path.realpath(os.path.join(src, f)), os.path.join(d, f))
+    stats = os.path.join(out, "stats", name)
+    os.makedirs(stats, mode=0o700, exist_ok=True)
+    if name.startswith("realtrain_"):
+        for f in glob.glob(os.path.join(LADDER_STATS, name[len("realtrain_"):], "snp_stats_train_*.npz")):
+            if not os.path.lexists(os.path.join(stats, os.path.basename(f))):
+                os.symlink(f, os.path.join(stats, os.path.basename(f)))
+    with open(os.path.join(d, "store.json"), "w") as f:
+        json.dump({**spec, "pos_mode": "pos", "snps": "snps.npz", "stats_dir": stats}, f, indent=1)
+    per = {k[4:]: int(len(v)) for k, v in lst.items() if k.startswith("idx_")}
+    log = {"gwas": gwas, "snps_tested": int(len(ss)), "snps_p_at_most_threshold": int((ss["NLOG10P"] >= -np.log10(P_MAX)).sum()),
+           "lead_snps": sum(per.values()), "snps_turned_to_ref": n_neg, "per_chrom": per, "ld_panel": bd.PANEL,
+           "selection": f"p <= {P_MAX:g} (from Z), clumped at r2 {R2:g} within {KB} kb", "seconds": round(time.time() - t0, 1)}
+    with open(os.path.join(d, "build_log.json"), "w") as f:
+        json.dump(log, f, indent=1)
     for f in os.listdir(d):
         if not os.path.islink(os.path.join(d, f)):
             os.chmod(os.path.join(d, f), 0o600)
