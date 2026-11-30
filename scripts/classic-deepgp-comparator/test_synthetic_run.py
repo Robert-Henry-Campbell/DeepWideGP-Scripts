@@ -81,11 +81,18 @@ def fakes(tmp_path, monkeypatch):
             "genostore.store": types.SimpleNamespace(GenoStore=Store), "main_genome": mg, "score_genome": sg}
     for k, v in mods.items():
         monkeypatch.setitem(sys.modules, k, v)
-    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=types.SimpleNamespace(empty_cache=lambda: None)))
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=types.SimpleNamespace(
+        empty_cache=lambda: None, max_memory_reserved=lambda: 3 * 2 ** 30, max_memory_allocated=lambda: 2 * 2 ** 30)))
     sr = load()
     cells = []
-    monkeypatch.setattr(sr.bl, "synthetic_cell", lambda out, trait, s, variants, threads: cells.append(
-        (out, trait, s, sorted(variants), threads)) or {"lead_snps": 5, "snps_p_at_most_threshold": 9, "seconds": 1.0})
+
+    def cell(out, trait, s, variants, threads):         # the list's build log, as build_lists writes it
+        cells.append((out, trait, s, sorted(variants), threads))
+        d = pathlib.Path(out) / trait / pathlib.Path(s).name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "build_log.json").write_text(json.dumps({"per_chrom": {"1": 1000, "2": 3000}}))
+        return {"lead_snps": 4000, "snps_p_at_most_threshold": 9000, "seconds": 1.0}
+    monkeypatch.setattr(sr.bl, "synthetic_cell", cell)
     monkeypatch.setattr(sys, "argv", ["pytest"])
     monkeypatch.chdir(tmp_path)
     return sr, seen, cells, src, DM, mg
@@ -112,6 +119,8 @@ def test_a_new_run_builds_its_list_trains_in_its_folder_and_is_scored(fakes, tmp
     res = pathlib.Path(t["cwd"]) / "DeepGP/results/DeepGP_snps_covs/additive/final_model"
     for c in ("synval", "realval"):
         assert json.loads((res / f"synthetic_{c}.json").read_text())["auroc"]["value"] == 0.7
+    assert json.loads((res / "gpu_memory.json").read_text()) == {"declared_gib": 3, "peak_reserved_gib": 3.0,
+                                                                 "peak_allocated_gib": 2.0}
 
 
 def test_a_run_with_a_record_is_only_scored_and_one_cut_short_starts_again(fakes, tmp_path):
@@ -139,3 +148,24 @@ def test_the_settings_are_the_papers_type_2_diabetes_ones_with_the_synthetic_rul
                                                          "--dropout": "0.2", "--lr": "7e-4", "--n_heads": "4",
                                                          "--n_fcn": "2", "--l2": "1e-4", "--patience": "10"}
     assert (a["--cov_dim"], a["--min_passes"], a["--seed"], a["--snp_stats"]) == ("2", "1", "1", "train")
+
+
+def test_select_only_builds_the_list_and_prints_the_memory_to_declare_without_training(fakes, tmp_path, capsys):
+    sr, seen, cells, src, DM, mg = fakes
+    sr.main(["--dataset", str(src), "--trait", "additive", "--out", str(tmp_path / "out"), "--select_only", "--threads", "2"])
+    assert len(cells) == 1 and cells[0][4] == 2
+    assert seen["trained"] == [] and seen["scored"] == [] and seen["evaluated"] == []
+    assert capsys.readouterr().out.strip().splitlines()[-1] == "3"                # the last line, for the chain
+
+
+def test_the_declared_memory_is_the_measured_model_with_room_to_spare():
+    sr = load()
+    # 64 x (1.7 x 4,000 + 4.35 x 3,000) KiB = 1.21 GiB; x 1.2 + 1 = 2.45 -> 3
+    assert sr.declared_gib({"1": 1000, "2": 3000}) == 3
+    def genome(total, largest):                       # 22 chromosomes: the largest, and the rest shared out
+        return {"1": largest, **{str(c): (total - largest) // 21 for c in range(2, 23)}}
+    # the real ladder's sizes: about 34,700 SNPs (largest chromosome about 3,000) measured 4.7 GB; 55,000 (4,800) about 8 GB
+    assert sr.declared_gib(genome(34716, 3000)) == 7
+    assert sr.declared_gib(genome(55000, 4800)) == 10
+    # this ladder's largest list, 172,469 SNPs at 6,907,904 (largest chromosome about 15,200): 28 of a card's 48 GB
+    assert sr.declared_gib(genome(172469, 15200)) == 28

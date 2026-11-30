@@ -2,8 +2,9 @@
 DeepWideGP copy that cover classic DeepGP's training and scoring; then a short run through synthetic_run.py itself on
 the smallest rung, cut to its first 2,000 training and 1,000 synthetic tuning people, patience 1 and the real
 tuning participants scored: the SNP list must be the one the full runs get, the run must train past one full pass,
-record each check, reproduce its record when re-scored and write every output the chain collects. Its folder in
-data/ is removed when it passes.
+record each check, stay within the GPU memory it declared (less 0.5 GiB for the CUDA context, which PyTorch does not
+count), reproduce its record when re-scored and write every output the chain collects. Its folder in data/ is
+removed when it passes.
     CUDA_VISIBLE_DEVICES=<gpu> python gpu_check.py <records folder R>      (environment as synthetic_chain.sh sets it)"""
 import csv
 import json
@@ -74,6 +75,7 @@ def main():
     scores = os.path.join(CHECK, "src", RUNG, "scores", "classic_deepgp", "synthetic", TRAIT)
     z = {s: np.load(os.path.join(scores, f"{s}.npz")) for s in ("val", "realval")}
     real = json.load(open(os.path.join(res, "synthetic_realval.json")))
+    mem = json.load(open(os.path.join(res, "gpu_memory.json")))
     problems = [what for what, ok in [
         (f"the list has {build['lead_snps']} SNPs, not {LEADS}", build["lead_snps"] == LEADS == rec["snps"]),
         ("the run stopped before one full pass", rec["steps"] >= one_pass),
@@ -82,8 +84,10 @@ def main():
         ("the scores lack people or the population scale", len(z["val"]["iid"]) == 1000 and len(z["realval"]["iid"]) == 20000
          and all("logit_population" in v.files for v in z.values())),
         ("the real tuning people were not set against the floor", np.isfinite(real["auroc"]["value"])),
+        (f"the run reserved {mem['peak_reserved_gib']} GiB, more than its {mem['declared_gib']} GiB less 0.5",
+         mem["peak_reserved_gib"] <= mem["declared_gib"] - 0.5),
     ] if not ok]
-    out.update(steps=rec["steps"], one_pass_steps=one_pass, snps=rec["snps"], val_auroc=rec["val_auroc"],
+    out.update(steps=rec["steps"], one_pass_steps=one_pass, snps=rec["snps"], val_auroc=rec["val_auroc"], gpu_memory=mem,
                realval_auroc=real["auroc"]["value"], seconds=round(time.time() - t0), problems=problems)
     with open(os.path.join(R, "logs", "gpu_check.json"), "w") as f:
         json.dump(out, f, indent=1)
