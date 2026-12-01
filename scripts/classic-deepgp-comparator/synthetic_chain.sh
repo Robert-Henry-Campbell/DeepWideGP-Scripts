@@ -1,11 +1,13 @@
 #!/bin/bash
 # Classic DeepGP on world r2's synthetic ladder (methods.md, "Synthetic ladder"; Robert, 30 Nov 2026): 34 runs, smallest
 # rung first: the additive, average and high non-additive traits on the 10 rungs up to 6,907,904, and the four
-# single-mechanism traits with the 1,726,976 rung. Workers share the list: a run is claimed, a collected run is skipped,
-# an unfinished one starts again from nothing, and a failure writes FAILED, which stops every worker. A run first picks
-# its SNPs (CPU, under a minute), then takes a card through the shared GPU queue (runs/gpu_queue/queue.sh), declaring
-# its peak GPU memory (from its list) and CORES, and frees the card when it ends. The first card first runs
-# gpu_check.py; the other workers start only once that has passed. Runs from a frozen copy made by freeze_synthetic.sh:
+# single-mechanism traits with the 1,726,976 rung: one end-to-end run (the smallest rung's additive trait), then the
+# longest first (Robert, 30 Nov). Workers share the list: a run is claimed, a collected run is skipped, an unfinished one
+# starts again from nothing, and a failure writes FAILED, which stops every worker. A run first picks its SNPs (CPU,
+# under a minute), then takes a card through the shared GPU queue (runs/gpu_queue/queue.sh), declaring its peak GPU
+# memory (from its list; CHECK_GIB while the GPU check is due) and CORES, and frees the card when it ends; a run or check
+# that runs out of GPU memory (a crowded card) goes back to the queue, up to TRIES times. Worker 1's first card first
+# runs gpu_check.py; the other workers start once the first run is collected. Runs from a frozen copy (freeze_synthetic.sh):
 #   setsid nohup bash <R>/code_<...>/scripts/synthetic_chain.sh [workers] > /dev/null 2>&1 < /dev/null &
 # Records in R (chain.log, logs/, results/, records/); lists and runs in D. After a failure: read the log FAILED names,
 # remove FAILED, relaunch. touch runs/gpu_queue/STOP makes waiting workers give up (a running training goes on).
@@ -23,13 +25,16 @@ export DEEPWIDEGP_REPO=$CODE/DeepWideGP DEEPGP_REPO=$CODE/DeepWideGP PYTHONPATH=
   OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 . "$CODE/gpu_queue/queue.sh"
 
-CELLS=()
-for r in realtrain_hm3plus_n13199 realtrain_hm3plus_n26287 realtrain_hm3plus_n53498 realtrain_hm3plus_n107743 \
-         realtrain_hm3plus realfirst_n431744 realfirst_n863488 realfirst_n1726976 realfirst_n3453952 \
-         realfirst_n6907904; do
-  for t in additive average_nonadditive highest_nonadditive; do CELLS+=("$r:$t"); done
+CELLS=(realtrain_hm3plus_n13199:additive)        # one end-to-end run first, then the longest first (Robert, 30 Nov)
+for r in realfirst_n6907904 realfirst_n3453952 realfirst_n1726976 realfirst_n863488 realfirst_n431744 realtrain_hm3plus \
+         realtrain_hm3plus_n107743 realtrain_hm3plus_n53498 realtrain_hm3plus_n26287 realtrain_hm3plus_n13199; do
+  for t in additive average_nonadditive highest_nonadditive; do
+    [ "$r:$t" = "${CELLS[0]}" ] || CELLS+=("$r:$t")
+  done
   if [ "$r" = realfirst_n1726976 ]; then for t in dominance epistasis gxsex gxage; do CELLS+=("$r:$t"); done; fi
 done
+CHECK_GIB=${CHECK_GIB:-14}                       # the GPU check's declared peak (it runs the GPU tests, then a short run)
+TRIES=${TRIES:-3}                                # a run that runs out of GPU memory goes back to the queue, this often
 
 note() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
 
@@ -65,22 +70,37 @@ worker() {
     if [[ ! $gib =~ ^[0-9]+$ ]]; then
       echo "worker $k FAILED choosing the SNPs of $ds/$t at $(date -u +%FT%TZ); see $rl" | tee -a "$R/FAILED" >> "$LOG"; return 1
     fi
-    take_gpu deepgp "$LOG" "$gib" "$CORES" || { note "worker $k: no GPU taken (STOP in the queue)"; return 1; }
-    if [ ! -f "$R/gpu_check.done" ]; then
-      note "worker $k: GPU check on GPU $GPU"
-      if CUDA_VISIBLE_DEVICES=$GPU "$PY" "$HERE/gpu_check.py" "$R" >> "$R/logs/gpu_check.log" 2>&1; then
-        touch "$R/gpu_check.done"; note "GPU check passed (logs/gpu_check.log)"
-      else
-        echo "worker $k FAILED the GPU check at $(date -u +%FT%TZ); see $R/logs/gpu_check.log" | tee -a "$R/FAILED" >> "$LOG"
-        release_gpu; return 1
+    for try in $(seq 1 "$TRIES"); do
+      need=$gib; [ ! -f "$R/gpu_check.done" ] && (( need < CHECK_GIB )) && need=$CHECK_GIB
+      take_gpu deepgp "$LOG" "$need" "$CORES" || { note "worker $k: no GPU taken (STOP in the queue)"; return 1; }
+      g=$GPU
+      if [ ! -f "$R/gpu_check.done" ]; then
+        note "worker $k: GPU check on GPU $g"
+        from=$(($(cat "$R/logs/gpu_check.log" 2> /dev/null | wc -l) + 1))
+        if CUDA_VISIBLE_DEVICES=$g "$PY" "$HERE/gpu_check.py" "$R" >> "$R/logs/gpu_check.log" 2>&1; then
+          touch "$R/gpu_check.done"; note "GPU check passed (logs/gpu_check.log)"
+        else
+          release_gpu
+          if (( try < TRIES )) && tail -n +"$from" "$R/logs/gpu_check.log" | grep -q "OutOfMemoryError"; then
+            note "worker $k: the GPU check ran out of GPU memory on GPU $g (try $try of $TRIES); back to the queue"; continue
+          fi
+          echo "worker $k FAILED the GPU check at $(date -u +%FT%TZ); see $R/logs/gpu_check.log" | tee -a "$R/FAILED" >> "$LOG"
+          return 1
+        fi
       fi
-    fi
-    note "worker $k starts $ds/$t on GPU $GPU ($gib GiB declared)"
-    CUDA_VISIBLE_DEVICES=$GPU "$PY" "$HERE/synthetic_run.py" --dataset "$W/$ds" --trait "$t" --out "$D" >> "$rl" 2>&1
-    s=$?; echo "exit $s at $(date -u +%FT%TZ)" >> "$rl"
-    release_gpu
+      note "worker $k starts $ds/$t on GPU $g ($gib GiB declared)"
+      from=$(($(wc -l < "$rl") + 1))
+      CUDA_VISIBLE_DEVICES=$g "$PY" "$HERE/synthetic_run.py" --dataset "$W/$ds" --trait "$t" --out "$D" >> "$rl" 2>&1
+      s=$?; echo "exit $s at $(date -u +%FT%TZ)" >> "$rl"
+      release_gpu
+      if [ $s -ne 0 ] && (( try < TRIES )) && tail -n +"$from" "$rl" | grep -q "OutOfMemoryError"; then
+        note "worker $k: $ds/$t ran out of GPU memory on GPU $g (try $try of $TRIES); back to the queue"; continue
+      fi
+      break
+    done
     if [ $s -eq 0 ] && s=$(collect "$ds" "$t" 2>> "$rl"); then
       note "worker $k done $ds/$t: $s"
+      [ -f "$R/first_run.done" ] || touch "$R/first_run.done"
     else
       echo "worker $k FAILED $ds/$t at $(date -u +%FT%TZ); see $rl" | tee -a "$R/FAILED" >> "$LOG"; return 1
     fi
@@ -96,8 +116,8 @@ rm -rf "${R:?}/claims"; mkdir "$R/claims"
 note "chain start: ${#CELLS[@]} runs, $WORKERS workers, code $CODE"
 worker 1 &
 first=$!
-until [ -f "$R/gpu_check.done" ] || [ -f "$R/FAILED" ] || ! kill -0 "$first" 2> /dev/null; do sleep "${CHECK_POLL:-60}"; done
-if [ -f "$R/gpu_check.done" ]; then for k in $(seq 2 "$WORKERS"); do worker "$k" & done; fi
+until [ -f "$R/first_run.done" ] || [ -f "$R/FAILED" ] || ! kill -0 "$first" 2> /dev/null; do sleep "${CHECK_POLL:-60}"; done
+if [ -f "$R/first_run.done" ]; then for k in $(seq 2 "$WORKERS"); do worker "$k" & done; fi
 wait
 n=$(ls "$R/results" | grep -c '\.json$')
 if [ -f "$R/FAILED" ] || [ "$n" -lt ${#CELLS[@]} ]; then note "chain ended: $n of ${#CELLS[@]} runs collected"; s=1
