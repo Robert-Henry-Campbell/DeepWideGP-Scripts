@@ -22,6 +22,12 @@ little weaker in men, and perhaps at older ages, but the differences are too sma
     acute myocardial infarction (0.91).
 - **Score × age, across diseases.** The odds ratio per SD changes by a factor of 0.984 per decade
   older (0.967 to 1.002), P = 0.08. It is below 1 in 22 of 30 diseases.
+  - Splitting at the median birth year gives the same answer. The older half's odds ratio per SD is
+    2.3% smaller than the younger half's: 0.977 (0.952 to 1.003), P = 0.085, below 1 in 20 of 30
+    diseases.
+  - Three diseases reach nominal P < 0.05 with the halves: diverticular disease (0.88), obesity
+    (0.88) and spondylosis (1.17, the other way).
+  - The split was chosen after the per-decade result was seen, so its P value is not a fresh test.
 - **Prediction.**
   - Cross-fitted, the two terms raise AUROC in 8 of 30 diseases. No interval lies above 0, and 4
     lie below it.
@@ -76,7 +82,7 @@ little weaker in men, and perhaps at older ages, but the differences are too sma
 | Acute myocardial infarction (I21) | 730 | 1.39 (1.29 to 1.50) | 0.91 (0.76 to 1.08) | 0.28 | 0.98 (0.87 to 1.10) | 0.72 | 0.71 | 0.744 | -0.0009 (-0.0018 to -0.0000) |
 | **Mean of 30** | | | 0.97 (0.94 to 0.99) | 0.0071 | 0.98 (0.97 to 1.00) | 0.081 | | 0.682 | -0.00026 (-0.00049 to -0.00005) |
 
-Unrounded values are in the table beside this document.
+Unrounded values are in the two tables beside this document, one for each way of coding age.
 
 ## What the results do not show
 

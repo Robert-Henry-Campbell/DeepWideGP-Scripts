@@ -29,11 +29,15 @@ For each disease, two logistic regressions are fitted on the tuning set.
   - Age is year of birth, reversed and in decades, so a positive value is older.
   - Recruitment spanned four years and follow-up ended at about the same date for everyone, so a
     decade earlier birth is about a decade older at both.
+- **Age as two halves:** a second version replaces score × age with score × older half. The older
+  half is the people born before the median year.
 
 ## Outcome measures and statistics
 
 - **Score × sex:** the ratio of the score's odds ratio per SD in men to that in women.
 - **Score × age:** the factor by which that odds ratio changes per decade older.
+- **Score × older half:** the ratio of that odds ratio in the older half to that in the younger
+  half.
 - **Tests:** both terms are estimated in the same model, each with a Wald 95% CI and P value.
   - Together, they are tested by a likelihood-ratio test on 2 degrees of freedom.
   - Benjamini–Hochberg q values are computed across the 30 diseases.
@@ -67,3 +71,9 @@ For each disease, two logistic regressions are fitted on the tuning set.
   question.
 - **Age is year of birth,** the study's covariate. Cases have no onset age, so age, birth cohort
   and time at risk cannot be separated.
+- **The two-halves version was chosen after the per-decade result was seen** (Robert, 2 Dec 2026),
+  so its P value is not a fresh test.
+  - Like the per-decade version, it gives the older half no step in risk of its own; age keeps its
+    linear term.
+  - Adding the step moves the per-disease log ratios by at most 0.027 (median 0.006), and the
+    across-disease P from 0.085 to 0.071.

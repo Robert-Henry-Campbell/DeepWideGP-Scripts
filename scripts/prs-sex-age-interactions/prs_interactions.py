@@ -1,7 +1,8 @@
 """Does the LDpred2-auto score's effect differ by sex or age? The PGI arm's tuning-set model (the score plus the 12
 covariates entered linearly, PGI/methods.md 6.1) with PRS x sex and PRS x age added, at the top UK Biobank rung
 (215,872 training participants), for the 30 diseases. Only the 20,000 tuning participants are read; the test table
-stays locked. Writes one aggregate table, prs_interactions.csv; per-person values stay in memory.
+stays locked. Writes one aggregate table, prs_interactions.csv (age in decades) or prs_interactions_half.csv
+(age as the older and younger halves); per-person values stay in memory.
 """
 import os
 import sys
@@ -30,12 +31,19 @@ FOLDS, B, SEED = 10, 2000, 1
 Z95 = norm.ppf(0.975)
 
 
-def designs(s, cov):
+AGE_TERMS = {"decades": "per_decade_older", "half": "older_vs_younger_half"}   # how age enters score x age
+
+
+def designs(s, cov, age="decades"):
     """The protocol's design (standardised score, then the 12 linear covariates), and the same with score x male
-    and score x age added. Age is decades before the mean birth year, so older is positive."""
+    and score x age added. Age is decades before the mean birth year (older is positive), or, with age="half",
+    1 for the older half (born before the median year) and 0 for the younger."""
+    if age not in AGE_TERMS:
+        raise ValueError(f"age must be one of {list(AGE_TERMS)}")
     z = (s - s.mean()) / s.std()
     male = (cov["sex"].to_numpy() == 1).astype(float)
-    older = (cov["birth_year"].mean() - cov["birth_year"].to_numpy()) / 10
+    born = cov["birth_year"].to_numpy()
+    older = (born.mean() - born) / 10 if age == "decades" else (born < np.median(born)).astype(float)
     x0 = np.column_stack([z, Basis("linear").fit(cov).transform(cov)])
     return x0, np.column_stack([x0, z * male, z * older])
 
@@ -108,12 +116,12 @@ def influence(r, x, y, j):
     return (a * (y - mu)[:, None]) @ np.linalg.inv((a * (mu * (1 - mu))[:, None]).T @ a)[:, j]
 
 
-def analyse(s, cov, y, counts):
+def analyse(s, cov, y, counts, age="decades"):
     """One disease. Estimates and the likelihood-ratio test come from fits on all tuning people; AUROCs from
     10-fold cross-fitted logits, with a paired bootstrap interval of their difference over ``counts``.
     Returns (row, cross-fitted logits without and with the two terms, the two interaction coefficients and
     each person's influence on them [n, 2])."""
-    x0, x1 = designs(s, cov)
+    x0, x1 = designs(s, cov, age)
     r0, r1 = fit(x0, y), fit(x1, y)
     folds = stratified_folds(y)
     cv0, cv1 = cross_fitted(x0, y, folds), cross_fitted(x1, y, folds)
@@ -123,7 +131,7 @@ def analyse(s, cov, y, counts):
     row = {"n": len(y), "n_cases": int(y.sum()), "auroc_in_sample": auroc(logit(r0, x0), y),
            **_ratio("prs_or_per_sd", r0, 1),
            **_ratio("men_vs_women", r1, j[0]),
-           **_ratio("per_decade_older", r1, j[1]),
+           **_ratio(AGE_TERMS[age], r1, j[1]),
            "p_joint": chi2.sf(2 * (r1["loglik"] - r0["loglik"]), 2),
            "auroc_base": a0, "auroc_with_terms": a1, "d_auroc": a1 - a0,
            "d_auroc_lo": np.percentile(d, 2.5), "d_auroc_hi": np.percentile(d, 97.5),
@@ -131,7 +139,7 @@ def analyse(s, cov, y, counts):
     return row, cv0, cv1, r1["coef"][j], np.column_stack([influence(r1, x1, y, k) for k in j])
 
 
-def main():
+def main(age="decades"):
     spec = RunSpec.load(DATASET)
     val = spec.table("val")                        # the 20,000 tuning participants
     with np.load(SCORES, allow_pickle=False) as f:
@@ -149,7 +157,7 @@ def main():
     for j, t in enumerate(spec.labels):
         y = Y[:, j]
         row, cv0, cv1, b, inf = analyse(pgi[:, j], cov, y,
-                                        resample_counts(bootstrap_indices(len(y), B, y=y, seed=SEED)))
+                                        resample_counts(bootstrap_indices(len(y), B, y=y, seed=SEED)), age)
         rows.append({"disease": t, **row})
         d_shared.append(boot_auroc(cv1, y, shared) - boot_auroc(cv0, y, shared))
         coefs.append(b)
@@ -178,14 +186,18 @@ def main():
             "d_auroc_lo": np.percentile(d, 2.5), "d_auroc_hi": np.percentile(d, 97.5),
             "d_auroc_in_sample": table["d_auroc_in_sample"].mean()}
     b, se = np.mean(coefs, axis=0), np.sqrt((np.mean(infl, axis=0) ** 2).sum(axis=0))
-    for k, name in enumerate(("men_vs_women", "per_decade_older")):
+    for k, name in enumerate(("men_vs_women", AGE_TERMS[age])):
         mean.update(_ratio(name, {"coef": b, "se": se}, k))
     table.insert(1, "title", [titles.loc[t, "icd10_title"].split(" (")[0] for t in spec.labels])
     table = pd.concat([table, pd.DataFrame([mean])], ignore_index=True)
     table = table.drop(columns=["auroc_in_sample", "prs_or_per_sd_p"])
-    table.to_csv(OUT, index=False, float_format="%.6g")
-    print(f"wrote {OUT}")
+    out = OUT if age == "decades" else OUT.replace(".csv", f"_{age}.csv")
+    table.to_csv(out, index=False, float_format="%.6g")
+    print(f"wrote {out}")
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--age", choices=list(AGE_TERMS), default="decades", help="how age enters score x age")
+    main(ap.parse_args().age)

@@ -11,14 +11,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import prs_interactions as P   # noqa: E402
 
 
-def _simulate(n, by_sex, by_age, seed=1):
-    """Score, covariates and labels with known log-OR changes per SD of score: by_sex in men, by_age per decade."""
+def _simulate(n, by_sex, by_age, seed=1, half=False):
+    """Score, covariates and labels with known log-OR changes per SD of score: by_sex in men, and by_age per decade
+    older or, with half=True, in the older half (whose risk then also steps up, unlike the analysis model's)."""
     rng = np.random.default_rng(seed)
-    cov = pd.DataFrame({"birth_year": rng.integers(1937, 1971, n) + 0.5, "sex": rng.integers(0, 2, n).astype(float)})
+    cov = pd.DataFrame({"birth_year": rng.uniform(1937, 1971, n), "sex": rng.integers(0, 2, n).astype(float)})
     for i in range(1, 11):
         cov[f"pc{i}"] = rng.normal(size=n)
     s = rng.normal(size=n)
-    older = (cov["birth_year"].mean() - cov["birth_year"].to_numpy()) / 10
+    born = cov["birth_year"].to_numpy()
+    older = (born < np.median(born)).astype(float) if half else (born.mean() - born) / 10
     sex = cov["sex"].to_numpy()
     eta = -2.0 + 0.4 * s + 0.3 * sex + 0.2 * older + 0.1 * cov["pc1"].to_numpy() + by_sex * s * sex + by_age * s * older
     y = (rng.random(n) < 1 / (1 + np.exp(-eta))).astype(float)
@@ -109,3 +111,26 @@ def test_analyse_returns_the_interaction_coefficients():
     row, cv0, cv1, b, inf = P.analyse(s, cov, y, _counts(y))
     assert np.allclose(np.exp(b), [row["men_vs_women"], row["per_decade_older"]])
     assert inf.shape == (len(y), 2) and cv0.shape == cv1.shape == (len(y),)
+
+
+def test_half_split_recovers_a_step_interaction():
+    s, cov, y = _simulate(60_000, 0.0, -0.2, seed=9, half=True)
+    row, *_ = P.analyse(s, cov, y, _counts(y), age="half")
+    name = "older_vs_younger_half"
+    se = (np.log(row[f"{name}_hi"]) - np.log(row[f"{name}_lo"])) / (2 * P.Z95)
+    assert abs(np.log(row[name]) + 0.2) < 4 * se
+    assert row[f"{name}_p"] < 1e-4
+
+
+def test_half_split_is_at_the_median():
+    s, cov, _ = _simulate(10_001, 0.0, 0.0)
+    _, x1 = P.designs(s, cov, age="half")
+    older = x1[:, -1] != 0
+    assert older.sum() == 5000
+    assert cov["birth_year"][older].max() < cov["birth_year"][~older].min()
+
+
+def test_unknown_age_coding_is_refused():
+    s, cov, _ = _simulate(100, 0.0, 0.0)
+    with pytest.raises(ValueError, match="age must be"):
+        P.designs(s, cov, age="tertiles")
